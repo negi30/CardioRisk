@@ -13,7 +13,14 @@ from pathlib import Path
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
 import streamlit as st
+
+from src.data_loader import ALL_FEATURES
+from src.train import train_models_runtime
+from src.utils import get_logger
+
+logger = get_logger("app")
 
 # Set page layout & configuration
 st.set_page_config(
@@ -30,35 +37,70 @@ METADATA_PATH = BASE_DIR / "models" / "metadata.json"
 FIGURES_DIR = BASE_DIR / "reports" / "figures"
 
 
+def _probe_sample_row() -> pd.DataFrame:
+    """Return a single valid sample DataFrame for verifying loaded pipelines."""
+    return pd.DataFrame(
+        [
+            {
+                "age": 55.0,
+                "trestbps": 130.0,
+                "chol": 240.0,
+                "thalach": 150.0,
+                "oldpeak": 1.0,
+                "ca": 0.0,
+                "sex": 1,
+                "cp": 3,
+                "fbs": 0,
+                "restecg": 0,
+                "exang": 0,
+                "slope": 2,
+                "thal": 3.0,
+            }
+        ]
+    )[ALL_FEATURES]
+
+
 @st.cache_resource
 def load_all_models():
-    """Load metadata and all available trained scikit-learn pipelines."""
-    if not MODEL_PATH.exists() or not METADATA_PATH.exists():
-        st.error(
-            "Model artifacts not found. Please train the model first by running:\n"
-            "```bash\npython -m src.train\n```"
-        )
-        st.stop()
-
-    with open(METADATA_PATH, "r") as f:
-        metadata = json.load(f)
-
-    models_dict = {}
-    
-    # Load individual pipelines if present, fallback to default heart_disease_model
+    """
+    Load metadata and all trained scikit-learn pipelines.
+    Automatically retrains cleanly in the active Python/scikit-learn runtime if
+    serialized .joblib artifacts are missing or incompatible across versions.
+    """
     model_files = {
         "Random Forest": BASE_DIR / "models" / "random_forest_pipeline.joblib",
         "Logistic Regression": BASE_DIR / "models" / "logistic_regression_pipeline.joblib",
         "XGBoost": BASE_DIR / "models" / "xgboost_pipeline.joblib",
     }
-    
-    for name, path in model_files.items():
-        if path.exists():
-            models_dict[name] = joblib.load(path)
-        else:
-            models_dict[name] = joblib.load(MODEL_PATH)
 
-    return models_dict, metadata
+    if MODEL_PATH.exists() and METADATA_PATH.exists():
+        try:
+            with open(METADATA_PATH, "r") as f:
+                metadata = json.load(f)
+
+            saved_sklearn = metadata.get("environment", {}).get("scikit_learn")
+            if saved_sklearn is not None and saved_sklearn != sklearn.__version__:
+                raise RuntimeError(
+                    f"scikit-learn version mismatch (artifact={saved_sklearn}, runtime={sklearn.__version__})"
+                )
+
+            models_dict = {}
+            probe_df = _probe_sample_row()
+            for name, path in model_files.items():
+                target_path = path if path.exists() else MODEL_PATH
+                pipeline = joblib.load(target_path)
+                # Verify inference works end-to-end under current runtime libraries
+                pipeline.predict_proba(probe_df)
+                models_dict[name] = pipeline
+
+            return models_dict, metadata
+        except Exception as exc:
+            logger.warning(
+                f"Serialized model artifacts could not be loaded cleanly ({exc}). "
+                "Rebuilding pipelines for the active runtime..."
+            )
+
+    return train_models_runtime(save_artifacts=True)
 
 
 # Ingest artifacts

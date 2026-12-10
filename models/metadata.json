@@ -1,7 +1,13 @@
 {
   "project_name": "Heart Disease Risk Prediction & Clinical Model Comparison",
-  "training_timestamp": "2026-10-02T13:49:39.877996+00:00",
+  "training_timestamp": "2026-12-10T19:16:17.450368+00:00",
   "random_seed": 42,
+  "environment": {
+    "python": "3.13.15",
+    "scikit_learn": "1.9.1",
+    "numpy": "2.5.3",
+    "xgboost": "3.4.1"
+  },
   "dataset_info": {
     "source": "UCI Machine Learning Repository (Cleveland Dataset ID 45)",
     "citation": "Janosi, A., Steinbrunn, W., Pfisterer, W., & Detrano, R. (1988). Heart Disease. UCI Machine Learning Repository.",

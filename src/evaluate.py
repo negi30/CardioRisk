@@ -2,7 +2,7 @@
 Evaluation metrics, clinical trade-off analysis, confusion matrices, and ROC visualizations.
 """
 
-from typing import Dict, List, Any, Tuple
+from typing import Dict, List, Any, Optional, Tuple
 from pathlib import Path
 import matplotlib.pyplot as plt
 import numpy as np
@@ -224,7 +224,7 @@ def analyze_thresholds(
     y_test: pd.Series,
     model_name: str,
     thresholds: List[float] = [0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60],
-    output_path: Path = FIGURES_DIR / "threshold_analysis.png",
+    output_path: Optional[Path] = FIGURES_DIR / "threshold_analysis.png",
 ) -> pd.DataFrame:
     """
     Evaluate candidate decision thresholds to assess clinical trade-offs between
@@ -249,14 +249,17 @@ def analyze_thresholds(
                 "Precision": round(prec, 4),
                 "F1": round(f1, 4),
                 "Accuracy": round(acc, 4),
-                "False Negatives": fn,
-                "False Positives": fp,
-                "True Positives": tp,
-                "True Negatives": tn,
+                "False Negatives": int(fn),
+                "False Positives": int(fp),
+                "True Positives": int(tp),
+                "True Negatives": int(tn),
             }
         )
 
     thresh_df = pd.DataFrame(records)
+
+    if output_path is None:
+        return thresh_df
 
     # Plot threshold trade-offs
     fig, (ax1, ax2) = plt.subplots(1, 2, figsize=(14, 5.5))

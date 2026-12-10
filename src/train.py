@@ -5,12 +5,15 @@ evaluates clinical trade-offs (Recall, FN, ROC-AUC), and saves deployment artifa
 
 from datetime import datetime, timezone
 import json
+import platform
 from pathlib import Path
 from typing import Dict, Any, Tuple
 
 import joblib
 import numpy as np
 import pandas as pd
+import sklearn
+import xgboost
 from sklearn.linear_model import LogisticRegression
 from sklearn.ensemble import RandomForestClassifier
 from sklearn.model_selection import train_test_split
@@ -39,33 +42,9 @@ from src.utils import set_seed, get_logger, MODELS_DIR, FIGURES_DIR, DEFAULT_RAN
 logger = get_logger("train")
 
 
-def train_and_evaluate_all() -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame, Any, str, float]:
-    """
-    Execute end-to-end model training, clinical comparison, threshold tuning, and artifact generation.
-    """
-    set_seed(DEFAULT_RANDOM_STATE)
-
-    # 1. Ingest dataset
-    X, y = load_processed_data()
-
-    # Save target distribution plot
-    plot_target_distribution(y, FIGURES_DIR / "target_distribution.png")
-
-    # 2. Stratified Train / Test Split (zero leakage: preprocessing fitted only on train)
-    X_train, X_test, y_train, y_test = train_test_split(
-        X,
-        y,
-        test_size=0.2,
-        random_state=DEFAULT_RANDOM_STATE,
-        stratify=y,
-    )
-    logger.info(
-        f"Data split: Train={len(X_train)} samples ({sum(y_train==1)} positive, {sum(y_train==0)} negative) | "
-        f"Test={len(X_test)} samples ({sum(y_test==1)} positive, {sum(y_test==0)} negative)"
-    )
-
-    # 3. Define the three candidate classification models
-    candidate_models = {
+def get_candidate_models() -> Dict[str, Any]:
+    """Return the configured candidate classification estimators."""
+    return {
         "Logistic Regression": LogisticRegression(
             max_iter=1000,
             random_state=DEFAULT_RANDOM_STATE,
@@ -89,10 +68,37 @@ def train_and_evaluate_all() -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame
         ),
     }
 
-    trained_pipelines = {}
+
+def _train_core(generate_figures: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any], pd.DataFrame, pd.DataFrame, Any, str, float]:
+    """
+    Core training and evaluation routine shared by CLI training and runtime fallback.
+    """
+    set_seed(DEFAULT_RANDOM_STATE)
+
+    # 1. Ingest dataset
+    X, y = load_processed_data()
+
+    if generate_figures:
+        plot_target_distribution(y, FIGURES_DIR / "target_distribution.png")
+
+    # 2. Stratified Train / Test Split (zero leakage: preprocessing fitted only on train)
+    X_train, X_test, y_train, y_test = train_test_split(
+        X,
+        y,
+        test_size=0.2,
+        random_state=DEFAULT_RANDOM_STATE,
+        stratify=y,
+    )
+    logger.info(
+        f"Data split: Train={len(X_train)} samples ({sum(y_train==1)} positive, {sum(y_train==0)} negative) | "
+        f"Test={len(X_test)} samples ({sum(y_test==1)} positive, {sum(y_test==0)} negative)"
+    )
+
+    # 3. Train each model in its self-contained Pipeline
+    candidate_models = get_candidate_models()
+    trained_pipelines: Dict[str, Any] = {}
     eval_results = []
 
-    # 4. Train each model in its self-contained Pipeline
     for name, clf in candidate_models.items():
         logger.info(f"--- Training {name} ---")
         pipe = create_full_pipeline(clf)
@@ -103,32 +109,28 @@ def train_and_evaluate_all() -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame
         res = evaluate_model(pipe, X_test, y_test, model_name=name, threshold=0.5)
         eval_results.append(res)
 
-        # Plot individual confusion matrix
-        safe_slug = "logistic" if name == "Logistic Regression" else ("random_forest" if name == "Random Forest" else "xgboost")
-        cm_path = FIGURES_DIR / f"confusion_matrix_{safe_slug}.png"
-        plot_confusion_matrix_figure(np.array(res["confusion_matrix"]), name, cm_path)
+        if generate_figures:
+            safe_slug = (
+                "logistic"
+                if name == "Logistic Regression"
+                else ("random_forest" if name == "Random Forest" else "xgboost")
+            )
+            cm_path = FIGURES_DIR / f"confusion_matrix_{safe_slug}.png"
+            plot_confusion_matrix_figure(np.array(res["confusion_matrix"]), name, cm_path)
 
-    # 5. Build and print comparison table
+    # 4. Build comparison table
     comparison_df = build_comparison_dataframe(eval_results)
-    plot_model_comparison(comparison_df, FIGURES_DIR / "model_comparison.png")
-    plot_combined_roc_curves(eval_results, FIGURES_DIR / "roc_curves.png")
+    if generate_figures:
+        plot_model_comparison(comparison_df, FIGURES_DIR / "model_comparison.png")
+        plot_combined_roc_curves(eval_results, FIGURES_DIR / "roc_curves.png")
 
-    print("\n======================= FINAL MODEL COMPARISON =======================")
-    print(comparison_df.to_string(index=False))
-    print("======================================================================\n")
-
-    # 6. Clinical Model Selection Logic
-    # Priority in clinical risk:
-    # 1. High Recall (minimize False Negatives)
-    # 2. High ROC-AUC (discriminative power across all thresholds)
-    # 3. Strong F1 score (balance of Precision and Recall)
-    # Sort models primarily by Recall descending, then ROC-AUC descending, then F1 descending
+    # 5. Clinical Model Selection Logic (Recall -> ROC-AUC -> F1)
     sorted_df = comparison_df.sort_values(by=["Recall", "ROC-AUC", "F1"], ascending=[False, False, False])
     selected_model_name = str(sorted_df.iloc[0]["Model"])
     selected_pipeline = trained_pipelines[selected_model_name]
     logger.info(f"Selected model based on clinical criteria: '{selected_model_name}'")
 
-    # 7. Classification Threshold Analysis for Selected Model
+    # 6. Classification Threshold Analysis for Selected Model
     threshold_range = [0.30, 0.35, 0.40, 0.45, 0.50, 0.55, 0.60]
     thresh_df = analyze_thresholds(
         selected_pipeline,
@@ -136,42 +138,26 @@ def train_and_evaluate_all() -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame
         y_test,
         model_name=selected_model_name,
         thresholds=threshold_range,
-        output_path=FIGURES_DIR / "threshold_analysis.png",
+        output_path=(FIGURES_DIR / "threshold_analysis.png") if generate_figures else None,
     )
 
-    print(f"\n============= THRESHOLD ANALYSIS ({selected_model_name}) =============")
-    print(thresh_df.to_string(index=False))
-    print("======================================================================\n")
-
-    # Determine recommended operational threshold:
-    # Look for threshold that maximizes Recall while keeping F1 >= 0.80 or minimizing FN.
-    # Default is 0.50 if balance is maintained, or lower if FN reduction is notable.
     best_thresh_row = thresh_df.loc[thresh_df["False Negatives"] == thresh_df["False Negatives"].min()].iloc[-1]
     recommended_threshold = float(best_thresh_row["Threshold"])
-    logger.info(f"Recommended operational threshold: {recommended_threshold} (FN={int(best_thresh_row['False Negatives'])}, Recall={best_thresh_row['Recall']:.4f})")
+    logger.info(
+        f"Recommended operational threshold: {recommended_threshold} "
+        f"(FN={int(best_thresh_row['False Negatives'])}, Recall={best_thresh_row['Recall']:.4f})"
+    )
 
-    # 8. Persist Artifacts
-    # Save default selected model
-    model_save_path = MODELS_DIR / "heart_disease_model.joblib"
-    joblib.dump(selected_pipeline, model_save_path)
-    logger.info(f"Saved selected pipeline to {model_save_path}")
-
-    # Save all three individual pipelines for live model switching
-    for name, pipe in trained_pipelines.items():
-        slug = name.lower().replace(" ", "_")
-        pipe_path = MODELS_DIR / f"{slug}_pipeline.joblib"
-        joblib.dump(pipe, pipe_path)
-        logger.info(f"Saved {name} pipeline to {pipe_path}")
-
-    # Also save separate components for modularity
-    joblib.dump(selected_pipeline.named_steps["classifier"], MODELS_DIR / "best_model.joblib")
-    joblib.dump(selected_pipeline.named_steps["preprocessor"], MODELS_DIR / "preprocessor.joblib")
-
-    # Save metadata JSON
     metadata = {
         "project_name": "Heart Disease Risk Prediction & Clinical Model Comparison",
         "training_timestamp": datetime.now(timezone.utc).isoformat(),
         "random_seed": DEFAULT_RANDOM_STATE,
+        "environment": {
+            "python": platform.python_version(),
+            "scikit_learn": sklearn.__version__,
+            "numpy": np.__version__,
+            "xgboost": xgboost.__version__,
+        },
         "dataset_info": {
             "source": "UCI Machine Learning Repository (Cleveland Dataset ID 45)",
             "citation": "Janosi, A., Steinbrunn, W., Pfisterer, W., & Detrano, R. (1988). Heart Disease. UCI Machine Learning Repository.",
@@ -202,10 +188,62 @@ def train_and_evaluate_all() -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame
         "threshold_analysis": thresh_df.to_dict(orient="records"),
     }
 
+    return trained_pipelines, metadata, comparison_df, thresh_df, selected_pipeline, selected_model_name, recommended_threshold
+
+
+def _save_artifacts(trained_pipelines: Dict[str, Any], selected_pipeline: Any, metadata: Dict[str, Any]) -> None:
+    """Persist trained pipelines and metadata JSON to MODELS_DIR."""
+    MODELS_DIR.mkdir(parents=True, exist_ok=True)
+    model_save_path = MODELS_DIR / "heart_disease_model.joblib"
+    joblib.dump(selected_pipeline, model_save_path)
+    logger.info(f"Saved selected pipeline to {model_save_path}")
+
+    for name, pipe in trained_pipelines.items():
+        slug = name.lower().replace(" ", "_")
+        pipe_path = MODELS_DIR / f"{slug}_pipeline.joblib"
+        joblib.dump(pipe, pipe_path)
+        logger.info(f"Saved {name} pipeline to {pipe_path}")
+
+    joblib.dump(selected_pipeline.named_steps["classifier"], MODELS_DIR / "best_model.joblib")
+    joblib.dump(selected_pipeline.named_steps["preprocessor"], MODELS_DIR / "preprocessor.joblib")
+
     metadata_path = MODELS_DIR / "metadata.json"
     with open(metadata_path, "w") as f:
         json.dump(metadata, f, indent=2)
     logger.info(f"Saved training metadata to {metadata_path}")
+
+
+def train_models_runtime(save_artifacts: bool = True) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    """
+    Train all pipelines in-memory for the active Python/scikit-learn runtime.
+    Used automatically if serialized .joblib artifacts are missing or incompatible.
+    """
+    trained_pipelines, metadata, _, _, selected_pipeline, _, _ = _train_core(generate_figures=False)
+    if save_artifacts:
+        try:
+            _save_artifacts(trained_pipelines, selected_pipeline, metadata)
+        except OSError as exc:
+            logger.warning(f"Skipping artifact persistence (filesystem not writable): {exc}")
+    return trained_pipelines, metadata
+
+
+def train_and_evaluate_all() -> Tuple[Dict[str, Any], pd.DataFrame, pd.DataFrame, Any, str, float]:
+    """
+    Execute end-to-end model training, clinical comparison, threshold tuning, and artifact generation.
+    """
+    trained_pipelines, metadata, comparison_df, thresh_df, selected_pipeline, selected_model_name, recommended_threshold = _train_core(
+        generate_figures=True
+    )
+
+    print("\n======================= FINAL MODEL COMPARISON =======================")
+    print(comparison_df.to_string(index=False))
+    print("======================================================================\n")
+
+    print(f"\n============= THRESHOLD ANALYSIS ({selected_model_name}) =============")
+    print(thresh_df.to_string(index=False))
+    print("======================================================================\n")
+
+    _save_artifacts(trained_pipelines, selected_pipeline, metadata)
 
     return metadata, comparison_df, thresh_df, selected_pipeline, selected_model_name, recommended_threshold
 

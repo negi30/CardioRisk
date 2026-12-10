@@ -20,6 +20,7 @@ from src.data_loader import (
 )
 from src.preprocessing import build_preprocessor, create_full_pipeline
 from src.evaluate import evaluate_model
+from src.train import train_models_runtime
 from src.utils import MODELS_DIR
 
 
@@ -233,3 +234,15 @@ def test_threshold_logic():
 
     assert res_sensitive["recall"] >= res_strict["recall"]
     assert res_sensitive["false_negatives"] <= res_strict["false_negatives"]
+
+
+def test_runtime_training_fallback(sample_patient_profiles):
+    """Verify in-memory runtime training fallback produces all 3 usable pipelines and metadata."""
+    pipelines, meta = train_models_runtime(save_artifacts=False)
+
+    assert set(pipelines.keys()) == {"Logistic Regression", "Random Forest", "XGBoost"}
+    assert "environment" in meta and "scikit_learn" in meta["environment"]
+    for name, pipe in pipelines.items():
+        proba = pipe.predict_proba(sample_patient_profiles["high_risk"])
+        assert proba.shape == (1, 2), f"Invalid shape for {name}"
+        assert proba[0, 1] > 0.50, f"Runtime fallback {name} underestimated high risk"
